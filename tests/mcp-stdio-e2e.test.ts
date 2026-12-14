@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import fs from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
@@ -27,7 +29,7 @@ import readline from "node:readline";
  *     `registerCapabilities` path would slip past the
  *     in-process tests. This suite catches all of those.
  *
- * Local / offline / no-network guarantee:
+ * Local / offline / no external provider guarantee:
  *   - The server is spawned in an isolated temp cwd so the
  *     project-local `.curion/` lives under that temp dir and
  *     the test does not touch the repo root, the developer's
@@ -43,6 +45,8 @@ import readline from "node:readline";
  *     ranking finds a hit and the provider is consulted
  *     — but the adapter's `missing-config` early-return
  *     means no network is ever contacted.
+ *   - The success-path round trip explicitly supplies dummy configuration
+ *     and an ephemeral loopback-only fake provider; no external calls.
  *   - The pre-seeded memory uses a controller-safe
  *     summary that does not contain any secret-shaped
  *     fragment.
@@ -90,13 +94,11 @@ import readline from "node:readline";
  *      `structuredContent: { status: "provider_error",
  *      reason }`.
  *
- * Out of scope (covered by other suites):
- *   - The `answered` path on `recall` (requires a real
- *     provider; covered by `tests/structured-content.test.ts`
- *     via the in-process projection path and the
- *     scripted-fetch pattern).
- *   - The `saved` path on `remember` (same reason).
- *   - The `clarification_needed` path on `remember` (same).
+ * Additional coverage:
+ *   - The success-path round trip below uses an isolated
+ *     loopback-only fake provider, not a real provider.
+ *   - The `clarification_needed` path on `remember` remains
+ *     covered by in-process tests.
  *
  * The tests are sequential within the file. They are
  * stable: no live network, no real API keys, and each
@@ -1480,6 +1482,138 @@ test("e2e: semantic enabled server keeps stdout JSON-RPC-safe and logs on stderr
     assert.match(stderr, /\[curion]/);
   } finally {
     await client.close();
+    rmProject(tmp);
+  }
+});
+
+test("e2e: offline remember.saved and recall.answered round trip", async () => {
+  const fact = "The project uses Postgres 16 for the primary store.";
+  const query = "Which Postgres version does the project use for its primary store?";
+  const answer = "Postgres 16 is the primary store.";
+  const model = "fixture-model";
+  const calls: string[] = [];
+  const failures: string[] = [];
+  // This fake server accepts only the expected two requests; never forwards them.
+  const server = createServer(async (req, res) => {
+    try {
+      assert.equal(req.method, "POST");
+      assert.equal(req.url, "/v1/chat/completions");
+      assert.equal(req.headers["content-type"], "application/json");
+      const chunks: Buffer[] = [];
+      let size = 0;
+      for await (const chunk of req) {
+        const bytes = Buffer.from(chunk);
+        size += bytes.length;
+        assert.ok(size <= 128 * 1024, "fixture request exceeded limit");
+        chunks.push(bytes);
+      }
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      assert.equal(body.model, model);
+      assert.ok(Array.isArray(body.messages) && body.messages.length > 0);
+      const prompt = JSON.stringify(body.messages);
+      const index = calls.length;
+      calls.push(req.url!);
+      assert.ok(index < 2, "unexpected retry or fallback");
+      let content: string;
+      if (index === 0) {
+        assert.ok(prompt.includes(fact), "analysis missing supplied fact");
+        content = JSON.stringify({
+          summary: fact,
+          confidence: 0.91,
+          tags: ["postgres", "storage"],
+          entities: [{ name: "Postgres", kind: "database" }],
+          classification: "fact",
+        });
+      } else {
+        assert.ok(prompt.includes(query), "recall missing query");
+        assert.ok(prompt.includes(fact), "recall did not retrieve the saved fact");
+        content = answer;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          id: "fixture",
+          model,
+          choices: [{ message: { role: "assistant", content } }],
+        })
+      );
+    } catch (error) {
+      failures.push(String(error));
+      res.writeHead(400, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "unexpected fixture request" }));
+    }
+  });
+  const { tmp } = seedProject();
+  let client: StdioMcpClient | undefined;
+  try {
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", resolve);
+    });
+    const port = (server.address() as AddressInfo).port;
+    const startClient = async () => {
+      client = await StdioMcpClient.start({
+        cwd: tmp,
+        env: {
+          ...StdioMcpClient.isolatedEnv(),
+          CURION_PRIMARY_API_KEY: "fixture-only",
+          CURION_PRIMARY_BASE_URL: `http://127.0.0.1:${port}/v1`,
+          CURION_PRIMARY_MODEL: model,
+          CURION_SEMANTIC_ENABLED: "0",
+          CURION_SEMANTIC_ALLOW_REMOTE: "0",
+          CURION_ADAPTER_TIMEOUT_MS: "5000",
+        },
+      });
+      await client.request("initialize", {
+        protocolVersion: "2024-11-05",
+        capabilities: {},
+        clientInfo: { name: "curion-offline-roundtrip", version: "0.0.0" },
+      });
+      client.notify("notifications/initialized", {});
+      return client;
+    };
+    const savingClient = await startClient();
+    const saved = await savingClient.callTool("remember", { text: fact });
+    assert.deepEqual(failures, []);
+    assert.notEqual(saved.isError, true);
+    assert.deepEqual(saved.structuredContent, {
+      status: "saved",
+      summary: fact,
+      kind: "fact",
+      confidence: 0.91,
+    });
+    assert.deepEqual(saved.content, [
+      {
+        type: "text",
+        text: `Saved memory (fact, confidence 0.91): ${fact}`,
+      },
+    ]);
+    assert.equal(calls.length, 1);
+
+    // Reopen the subprocess: the recall must read the persisted memory, not
+    // an in-memory object carried over from the remember call.
+    await savingClient.close();
+    const recallingClient = await startClient();
+    const recalled = await recallingClient.callTool("recall", { text: query });
+    assert.deepEqual(failures, []);
+    assert.notEqual(recalled.isError, true);
+    assert.deepEqual(recalled.structuredContent, {
+      status: "answered",
+      answer,
+      source: "local",
+    });
+    assert.deepEqual(recalled.content, [{ type: "text", text: answer }]);
+    await recallingClient.close();
+    assert.deepEqual(failures, []);
+    assert.deepEqual(calls, ["/v1/chat/completions", "/v1/chat/completions"]);
+  } finally {
+    await client?.close();
+    server.closeAllConnections();
+    if (server.listening) {
+      await new Promise<void>((resolve, reject) =>
+        server.close((error) => (error ? reject(error) : resolve()))
+      );
+    }
     rmProject(tmp);
   }
 });
